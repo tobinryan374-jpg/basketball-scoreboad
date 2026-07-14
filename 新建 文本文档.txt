@@ -1,0 +1,1059 @@
+#include<reg51.h>                // 包含51单片机头文件
+
+typedef unsigned char uchar;     // 定义无符号字符类型别名
+typedef unsigned int uint;       // 定义无符号整型类型别名
+
+// LCD1602控制引脚定义
+sbit RS = P2^6;                  // 数据/命令选择引脚
+sbit RW = P2^5;                  // 读写控制引脚
+sbit E  = P2^7;                  // 使能引脚
+
+// 蜂鸣器引脚定义
+sbit BEEP_HIGH = P3^4;           // 高频率蜂鸣器（节开始/结束）
+sbit BEEP_LOW = P3^5;            // 低频率蜂鸣器（24秒结束）
+
+// 全局变量定义
+char change_flag, sec_flag;      // change_flag:交换标志 sec_flag:24秒计时状态标志
+char miao, fen, num, time, sec_24;  // 时间相关变量
+uint a_team, b_team;             // A队和B队比分
+
+// LCD显示内容定义
+uchar code table1[] = "  A0000:B0000 ";    // 第一行默认显示
+uchar table2[17];                // 第二行显示缓存（动态生成）
+
+uchar key = 0;                   // 按键值存储变量
+uchar total_sections = 4;        // 总节数（最大4节）
+uchar sections_time[4] = {12, 12, 12, 12};  // 各节时间（分钟）
+uchar overtime_time = 5;         // 加时赛时间（5分钟）
+bit overtime_mode = 0;           // 加时赛模式标志
+bit game_over = 0;               // 比赛结束标志
+bit showing_victory = 0;         // 正在显示胜利信息标志
+bit beep_high_on = 0;            // 高频率蜂鸣器状态
+bit beep_low_on = 0;             // 低频率蜂鸣器状态
+uint beep_high_count = 0;        // 高频率蜂鸣器计数
+uint beep_low_count = 0;         // 低频率蜂鸣器计数
+uint beep_high_freq = 500;       // 高频率初始值（约1000Hz）
+uint beep_low_freq = 1000;       // 低频率初始值（约500Hz）
+
+/*************************************************
+函数名：delay_uint
+功能：微秒级延时
+参数：i - 延时循环次数
+*************************************************/
+void delay_uint(uint i) {
+    while(i--);
+}
+
+/*************************************************
+函数名：Matrix_buttons_scan
+功能：4×4矩阵键盘扫描
+返回：按下的键值（1-16），无按键返回0
+*************************************************/
+uchar Matrix_buttons_scan() {
+    uchar i, j;
+    i = 0;
+    j = 0;
+    P1 = 0x0f;
+    if(P1 != 0x0f) {
+        delay_uint(10000);
+        if(P1 != 0x0f) {
+            switch(P1) {
+                case 0x0e: i = 3; break;
+                case 0x0d: i = 2; break;
+                case 0x0b: i = 1; break;
+                case 0x07: i = 0; break;
+            }
+            P1 = 0xf0;
+            switch(P1) {
+                case 0xe0: j = 13; break;
+                case 0xd0: j =  9; break;
+                case 0xb0: j =  5; break;
+                case 0x70: j =  1; break;
+            }
+        }
+    }
+    if(key != i + j) {
+        key = i + j;
+        return key;
+    } else {
+        return 0;
+    }
+}
+
+/*************************************************
+函数名：delay
+功能：毫秒级延时
+参数：z - 延时毫秒数
+*************************************************/
+void delay(uint z) {
+    uint x;
+    uchar y;
+    for(x = z; x > 0; x--)
+        for(y = 110; y > 0; y--);
+}
+
+/*************************************************
+函数名：write_com
+功能：向LCD1602写入命令
+参数：com - 要写入的命令
+*************************************************/
+void write_com(uchar com) {
+    RS = 0;
+    RW = 0;
+    P0 = com;
+    delay(5);
+    E = 1;
+    delay(5);
+    E = 0;
+}
+
+/*************************************************
+函数名：write_date
+功能：向LCD1602写入数据
+参数：date - 要写入的数据
+*************************************************/
+void write_date(uchar date) {
+    RS = 1;
+    RW = 0;
+    P0 = date;
+    delay(5);
+    E = 1;
+    delay(5);
+    E = 0;
+}
+
+/*************************************************
+函数名：write_string
+功能：在LCD指定位置显示字符串
+参数：hang - 行号(1或2)
+      add  - 列偏移地址
+      p    - 要显示的字符串指针
+*************************************************/
+void write_string(uchar hang, uchar add, uchar *p) {
+    uchar count = 0;
+    
+    if(hang == 1)
+        write_com(0x80 + add);
+    else
+        write_com(0x80 + 0x40 + add);
+    
+    while(1) {
+        if(*p == '\0') break;
+        if(count >= 16) break;
+        write_date(*p);
+        p++;
+        count++;
+    }
+}
+
+/*************************************************
+函数名：start_high_beep
+功能：启动高频率蜂鸣器（3秒）
+说明：用于节开始和节结束提示
+*************************************************/
+void start_high_beep() {
+    beep_high_on = 1;            // 开启高频率蜂鸣器
+    beep_high_count = 0;         // 重置计数
+    TH0 = (65536 - beep_high_freq) / 256;  // 设置高频率
+    TL0 = (65536 - beep_high_freq) % 256;
+    TR0 = 1;                     // 启动定时器0
+    ET0 = 1;                     // 开启定时器0中断
+}
+
+/*************************************************
+函数名：start_low_beep
+功能：启动低频率蜂鸣器（2秒）
+说明：用于24秒计时结束提示
+*************************************************/
+void start_low_beep() {
+    beep_low_on = 1;             // 开启低频率蜂鸣器
+    beep_low_count = 0;          // 重置计数
+    TH0 = (65536 - beep_low_freq) / 256;   // 设置低频率
+    TL0 = (65536 - beep_low_freq) % 256;
+    TR0 = 1;                     // 启动定时器0
+    ET0 = 1;                     // 开启定时器0中断
+}
+
+/*************************************************
+函数名：show_victory_animation
+功能：显示胜利动画
+说明：比赛结束后显示GAME OVER -> A/B WIN -> 笑脸
+*************************************************/
+void show_victory_animation() {
+    // 标志正在显示胜利信息，暂停其他功能
+    showing_victory = 1;
+    
+    // 1. 显示 GAME OVER
+    write_string(1, 0, "    GAME OVER   ");
+    write_string(2, 0, "                ");
+    delay(2000);
+    
+    // 2. 显示胜利队伍
+    if(a_team > b_team) {
+        if(change_flag) {
+            write_string(1, 0, "     B WIN!     ");
+        } else {
+            write_string(1, 0, "     A WIN!     ");
+        }
+    } else if(b_team > a_team) {
+        if(change_flag) {
+            write_string(1, 0, "     A WIN!     ");
+        } else {
+            write_string(1, 0, "     B WIN!     ");
+        }
+    } else {
+        // 平局情况
+        write_string(1, 0, "    TIE GAME    ");
+    }
+    write_string(2, 0, "                ");
+    delay(2000);
+    
+    // 3. 显示笑脸（平局时也显示笑脸）
+    write_string(1, 0, "                ");
+    write_string(2, 0, "     :) :)      ");
+    delay(2000);
+    
+    // 4. 恢复正常显示
+    showing_victory = 0;
+    game_over = 1;  // 设置比赛结束标志
+}
+
+/*************************************************
+函数名：update_table2
+功能：更新第二行显示内容（动态生成）
+*************************************************/
+void update_table2() {
+    // 格式: "MM:SS SEC-N 24" 或 "MM:SS OT-N 24"
+    // 位置: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+    
+    table2[0] = '0' + fen / 10;      // 分钟十位
+    table2[1] = '0' + fen % 10;      // 分钟个位
+    table2[2] = ':';
+    table2[3] = '0' + miao / 10;     // 秒十位
+    table2[4] = '0' + miao % 10;     // 秒个位
+    table2[5] = ' ';
+    
+    if(overtime_mode) {              // 加时赛模式
+        table2[6] = 'O';             // O
+        table2[7] = 'T';             // T
+        table2[8] = '-';             // -
+		table2[9] = '-';
+        table2[10] = '0' + num;       // 加时赛节数（OT-1, OT-2等）
+    } else {                         // 常规比赛模式
+        table2[6] = 'S';             // S
+        table2[7] = 'E';             // E
+        table2[8] = 'C';             // C
+        table2[9] = '-';             // -
+        table2[10] = '0' + num;      // 常规节数
+    }
+    
+    table2[11] = ' ';
+    table2[12] = '2';
+    table2[13] = '4';
+    table2[14] = ' ';
+    table2[15] = ' ';
+    table2[16] = '\0';
+}
+
+/*************************************************
+函数名：update_leading_team
+功能：更新领先队伍显示
+*************************************************/
+void update_leading_team() {
+    write_com(0x80 + 15);
+    
+    if(a_team > b_team) {
+        if(change_flag) {
+            write_date('B');
+        } else {
+            write_date('A');
+        }
+    } else if(b_team > a_team) {
+        if(change_flag) {
+            write_date('A');
+        } else {
+            write_date('B');
+        }
+    } else {
+        write_date(' ');
+    }
+    
+    write_com(0x80 + 15);
+}
+
+/*************************************************
+函数名：start_overtime
+功能：开始加时赛
+说明：通过外部中断0调用
+*************************************************/
+void start_overtime() interrupt 0 {
+    // 如果正在显示胜利信息，不响应
+    if(showing_victory) return;
+    
+    // 清除比赛结束标志
+    game_over = 0;
+    
+    // 直接进入加时赛模式，无需任何条件
+    overtime_mode = 1;           // 进入加时赛模式
+    
+    num = 1;                     // 加时赛节数从1开始（OT-1）
+    fen = overtime_time;         // 设置加时赛时间为5分钟
+    miao = 0;
+    sec_24 = 24;                 // 重置24秒
+    sec_flag = 0;
+    TR1 = 0;                     // 暂停计时，等待手动开始
+    
+    // 确保定时器中断开启
+    ET1 = 1;
+    
+    // 蜂鸣器提示加时赛开始
+    start_high_beep();
+    
+    // 更新第二行显示
+    update_table2();
+    
+    // ============ 修复问题2：恢复第一行显示 ============
+    // 恢复第一行显示
+    write_com(0x80);
+    if(change_flag) {
+        write_string(1, 2, "B");
+        write_string(1, 8, "A");
+    } else {
+        write_string(1, 2, "A");
+        write_string(1, 8, "B");
+    }
+    
+    // 显示A队分数
+    if(change_flag) {
+        write_com(0x80 + 4); // B队位置
+        write_date(0x30 + b_team / 100);
+        write_date(0x30 + (b_team % 100) / 10);
+        write_date(0x30 + b_team % 10);
+        
+        write_com(0x80 + 10); // A队位置
+        write_date(0x30 + a_team / 100);
+        write_date(0x30 + (a_team % 100) / 10);
+        write_date(0x30 + a_team % 10);
+    } else {
+        write_com(0x80 + 4); // A队位置
+        write_date(0x30 + a_team / 100);
+        write_date(0x30 + (a_team % 100) / 10);
+        write_date(0x30 + a_team % 10);
+        
+        write_com(0x80 + 10); // B队位置
+        write_date(0x30 + b_team / 100);
+        write_date(0x30 + (b_team % 100) / 10);
+        write_date(0x30 + b_team % 10);
+    }
+    
+    // 更新领先队伍显示
+    update_leading_team();
+    
+    // 显示第二行
+    write_string(2, 0, table2);
+    // ============ 修复问题2结束 ============
+    
+    // 显示提示信息
+    write_string(2, 0, "OVERTIME START ");
+    delay(1000);
+    write_string(2, 0, table2);
+}
+
+/*************************************************
+函数名：immediate_end_game_interrupt
+功能：立即结束比赛中断
+说明：通过外部中断1调用
+*************************************************/
+void immediate_end_game_interrupt() interrupt 2 {
+    // 如果正在显示胜利信息，不重复触发
+    if(showing_victory) return;
+    
+    // ============ 修复问题1：添加蜂鸣器 ============
+    // 蜂鸣器提示比赛结束
+    start_high_beep();
+    // ============ 修复问题1结束 ============
+    
+    // 停止所有计时器
+    TR1 = 0;        // 停止主计时器
+    
+    // 显示立即结束比赛信息
+    write_string(1, 0, " GAME TERMINATED");
+    write_string(2, 0, " BY REFEREE     ");
+    delay(2000);
+    
+    // 调用胜利动画函数
+    show_victory_animation();
+}
+
+/*************************************************
+函数名：LCD1602_init
+功能：LCD1602初始化及系统变量初始化
+*************************************************/
+void LCD1602_init() {
+    // 外部中断0初始化（用于加时赛）
+    IT0 = 1;        // 设置外部中断0为边沿触发方式
+    EX0 = 1;        // 允许外部中断0
+    
+    // 外部中断1初始化（用于立即结束比赛）
+    IT1 = 1;        // 设置外部中断1为边沿触发方式
+    EX1 = 1;        // 允许外部中断1
+    
+    EA = 1;         // 开启总中断
+    
+    // 系统变量初始化
+    a_team = 0;
+    b_team = 0;
+    time = 0;
+    
+    // 定时器1初始化（用于比赛计时）
+    TMOD = 0x11;    // 设置定时器1为模式1，定时器0也为模式1
+    TL1 = 0x00;
+    TH1 = 0x4c;
+    ET1 = 1;
+    TR1 = 0;
+    
+    // 定时器0初始化（用于蜂鸣器）
+    TL0 = 0x00;
+    TH0 = 0x00;
+    ET0 = 0;        // 初始关闭定时器0中断
+    TR0 = 0;        // 初始关闭定时器0
+    
+    // 比赛参数初始化
+    fen = sections_time[0];
+    num = 1;
+    miao = 0;
+    sec_24 = 24;
+    change_flag = 0;
+    overtime_mode = 0;
+    game_over = 0;
+    showing_victory = 0;
+    
+    // 蜂鸣器初始化
+    beep_high_on = 0;
+    beep_low_on = 0;
+    beep_high_count = 0;
+    beep_low_count = 0;
+    BEEP_HIGH = 0;
+    BEEP_LOW = 0;
+    
+    // 生成初始第二行显示
+    update_table2();
+    
+    // LCD初始化设置
+    write_com(0x38);
+    write_com(0x0c);
+    write_com(0x06);
+    write_com(0x01);
+    delay(50);
+    
+    // 显示初始内容
+    write_string(1, 0, table1);
+    write_string(2, 0, table2);
+    
+    // 显示领先队伍
+    update_leading_team();
+}
+
+/*************************************************
+函数名：point_lcd
+功能：更新比分显示并更新领先队伍
+*************************************************/
+void point_lcd(uchar add, uchar dat) {
+    // 如果正在显示胜利信息，不更新比分
+    if(showing_victory) return;
+    
+    write_com(0x80);
+    
+    if(change_flag) {
+        write_string(1, 2, "B");
+        write_string(1, 8, "A");
+    } else {
+        write_string(1, 2, "A");
+        write_string(1, 8, "B");
+    }
+    
+    if(change_flag) {
+        if(add == 0x04) {
+            add = 0x0A;
+        } else if(add == 0x0A) {
+            add = 0x04;
+        }
+    }
+    
+    write_com(0x80 + add);
+    write_date(0x30 + dat / 100);
+    write_date(0x30 + (dat % 100) / 10);
+    write_date(0x30 + dat % 10);
+    
+    update_leading_team();
+}
+
+/*************************************************
+函数名：show_section_changed
+功能：显示节数已更改的提示
+*************************************************/
+void show_section_changed(uchar section_num) {
+    // 如果正在显示胜利信息，不显示提示
+    if(showing_victory) return;
+    
+    // 显示提示信息
+    write_string(2, 0, "SEC CHANGED    ");
+    delay(1000);
+    
+    // 恢复第二行显示
+    write_string(2, 0, table2);
+}
+
+/*************************************************
+函数名：exit_overtime_mode
+功能：退出加时赛模式，返回常规比赛
+*************************************************/
+void exit_overtime_mode() {
+    // 如果正在显示胜利信息，不执行
+    if(showing_victory) return;
+    
+    overtime_mode = 0;           // 退出加时赛模式
+    game_over = 0;               // 清除比赛结束标志
+    
+    num = 1;                     // 回到常规比赛第1节
+    fen = sections_time[0];      // 设置时间为第1节时间
+    miao = 0;
+    sec_24 = 24;                 // 重置24秒
+    sec_flag = 0;
+    TR1 = 0;                     // 暂停计时
+    
+    // 确保定时器中断开启
+    ET1 = 1;
+    
+    // 蜂鸣器提示节开始
+    start_high_beep();
+    
+    // 更新第二行显示
+    update_table2();
+    
+    // ============ 恢复第一行显示 ============
+    write_com(0x80);
+    if(change_flag) {
+        write_string(1, 2, "B");
+        write_string(1, 8, "A");
+    } else {
+        write_string(1, 2, "A");
+        write_string(1, 8, "B");
+    }
+    
+    // 显示A队分数
+    if(change_flag) {
+        write_com(0x80 + 4); // B队位置
+        write_date(0x30 + b_team / 100);
+        write_date(0x30 + (b_team % 100) / 10);
+        write_date(0x30 + b_team % 10);
+        
+        write_com(0x80 + 10); // A队位置
+        write_date(0x30 + a_team / 100);
+        write_date(0x30 + (a_team % 100) / 10);
+        write_date(0x30 + a_team % 10);
+    } else {
+        write_com(0x80 + 4); // A队位置
+        write_date(0x30 + a_team / 100);
+        write_date(0x30 + (a_team % 100) / 10);
+        write_date(0x30 + a_team % 10);
+        
+        write_com(0x80 + 10); // B队位置
+        write_date(0x30 + b_team / 100);
+        write_date(0x30 + (b_team % 100) / 10);
+        write_date(0x30 + b_team % 10);
+    }
+    
+    // 更新领先队伍显示
+    update_leading_team();
+    
+    // 显示第二行
+    write_string(2, 0, table2);
+    // ============ 恢复第一行显示结束 ============
+    
+    // 显示提示信息
+    write_string(2, 0, "RETURN TO REG  ");
+    delay(1000);
+    write_string(2, 0, table2);
+}
+
+/*************************************************
+函数名：reset_to_section
+功能：重置比赛到指定节数
+参数：section_num - 要切换到的节数（1-4）
+说明：专门用于从比赛结束状态恢复到正常模式
+*************************************************/
+void reset_to_section(uchar section_num) {
+    // 清除所有结束状态
+    game_over = 0;
+    overtime_mode = 0;
+    showing_victory = 0;
+    
+    // 重置比赛参数
+    num = section_num;
+    fen = sections_time[section_num-1];
+    miao = 0;
+    sec_24 = 24;
+    sec_flag = 0;
+    TR1 = 0;
+    
+    // 确保定时器中断开启
+    ET1 = 1;
+    
+    // 蜂鸣器提示节开始
+    start_high_beep();
+    
+    // 更新显示内容
+    update_table2();
+    
+    // ============ 修复问题3：完全清除并恢复第一行 ============
+    // 清空第一行
+    write_string(1, 0, "                ");
+    
+    // 重新显示第一行
+    write_com(0x80);
+    if(change_flag) {
+        write_string(1, 2, "B");
+        write_string(1, 8, "A");
+    } else {
+        write_string(1, 2, "A");
+        write_string(1, 8, "B");
+    }
+    
+    // 显示A队分数
+    if(change_flag) {
+        write_com(0x80 + 4); // B队位置
+        write_date(0x30 + b_team / 100);
+        write_date(0x30 + (b_team % 100) / 10);
+        write_date(0x30 + b_team % 10);
+        
+        write_com(0x80 + 10); // A队位置
+        write_date(0x30 + a_team / 100);
+        write_date(0x30 + (a_team % 100) / 10);
+        write_date(0x30 + a_team % 10);
+    } else {
+        write_com(0x80 + 4); // A队位置
+        write_date(0x30 + a_team / 100);
+        write_date(0x30 + (a_team % 100) / 10);
+        write_date(0x30 + a_team % 10);
+        
+        write_com(0x80 + 10); // B队位置
+        write_date(0x30 + b_team / 100);
+        write_date(0x30 + (b_team % 100) / 10);
+        write_date(0x30 + b_team % 10);
+    }
+    
+    // 更新领先队伍显示
+    update_leading_team();
+    // ============ 修复问题3结束 ============
+    
+    // 显示第二行
+    write_string(2, 0, table2);
+    
+    // 显示24秒
+    write_com(0x80 + 0x4e);
+    write_date(0x30 + sec_24 / 10);
+    write_date(0x30 + sec_24 % 10);
+    write_com(0x80 + 0x4e);
+    
+    // 显示提示信息
+    write_string(2, 0, "RESET TO SEC-  ");
+    write_com(0x80 + 0x4f);
+    write_date('0' + section_num);
+    delay(1000);
+    write_string(2, 0, table2);
+}
+
+/*************************************************
+函数名：change_section
+功能：切换比赛节数
+参数：section_num - 要切换到的节数（1-4）
+*************************************************/
+void change_section(uchar section_num) {
+    // 如果正在显示胜利信息，不执行
+    if(showing_victory) return;
+    
+    // 如果比赛已经结束，调用重置函数
+    if(game_over) {
+        reset_to_section(section_num);
+        return;
+    }
+    
+    // 如果处于加时赛模式，并且按下了"切换到第1节"的按键
+    if(overtime_mode && section_num == 1) {
+        // 这是退出加时赛模式的快捷键
+        exit_overtime_mode();
+        return;
+    }
+    
+    // 如果处于加时赛模式，按下其他节数按键则提示
+    if(overtime_mode) {
+        write_string(2, 0, "PRESS SEC-1 TO ");
+        delay(1000);
+        write_string(2, 0, "EXIT OT MODE   ");
+        delay(1000);
+        write_string(2, 0, table2);
+        return;
+    }
+    
+    // 常规比赛模式下的节数切换
+    if(section_num >= 1 && section_num <= total_sections) {
+        num = section_num;
+        fen = sections_time[section_num-1];
+        miao = 0;
+        TR1 = 0;
+        
+        // 蜂鸣器提示节开始
+        start_high_beep();
+        
+        update_table2();
+        write_string(2, 0, table2);
+        show_section_changed(section_num);
+        
+        sec_24 = 24;
+        sec_flag = 0;
+        write_com(0x80 + 0x4e);
+        write_date(0x30 + sec_24 / 10);
+        write_date(0x30 + sec_24 % 10);
+        write_com(0x80 + 0x4e);
+    }
+}
+
+/*************************************************
+函数名：update_time_display
+功能：更新比赛时间显示
+*************************************************/
+void update_time_display() {
+    // 如果正在显示胜利信息，不更新时间显示
+    if(showing_victory) return;
+    
+    write_com(0x80 + 0x40);
+    write_date(0x30 + fen / 10);
+    write_date(0x30 + fen % 10);
+    write_com(0x80 + 0x43);
+    write_date(0x30 + miao / 10);
+    write_date(0x30 + miao % 10);
+}
+
+/*************************************************
+函数名：keyscan
+功能：按键扫描与处理
+*************************************************/
+void keyscan() {
+    uchar i = 0;
+	// 如果正在显示胜利信息，不响应按键
+    if(showing_victory) return;
+    
+    
+    i = Matrix_buttons_scan();
+    
+    if(i == 1) {
+        if(a_team < 1000) a_team++;
+        point_lcd(0x04, a_team);
+    } 
+    else if(i == 2) {
+        if(a_team < 1000) a_team = a_team + 2;
+        point_lcd(0x04, a_team);
+    } 
+    else if(i == 3) {
+        if(a_team < 1000) a_team = a_team + 3;
+        point_lcd(0x04, a_team);
+    } 
+    else if(i == 4) {
+        if(a_team >= 1) a_team = a_team - 1;
+        point_lcd(0x04, a_team);
+    }
+    else if(i == 5) {
+        if(b_team < 1000) b_team++;
+        point_lcd(0x0A, b_team);
+    } 
+    else if(i == 6) {
+        if(b_team < 1000) b_team = b_team + 2;
+        point_lcd(0x0A, b_team);
+    } 
+    else if(i == 7) {
+        if(b_team < 1000) b_team = b_team + 3;
+        point_lcd(0x0A, b_team);
+    } 
+    else if(i == 8) {
+        if(b_team >= 1) b_team = b_team - 1;
+        point_lcd(0x0A, b_team);
+    }
+    else if(i == 9) {
+        if(change_flag) {
+            change_flag = 0;
+        } else {
+            change_flag = 1;
+        }
+        point_lcd(0x04, a_team);
+        point_lcd(0x0A, b_team);
+    } 
+    else if(i == 10) {
+        // 只有在比赛未结束时可以启动/暂停
+        if(!game_over) {
+            TR1 = ~TR1;
+            // 如果启动计时，蜂鸣器提示节开始
+            if(TR1) {
+                start_high_beep();
+            }
+        }
+    } 
+    else if(i == 11) {
+        sec_24 = 24;
+        sec_flag = 0;
+        write_com(0x80 + 0x4e);
+        write_date(0x30 + sec_24 / 10);
+        write_date(0x30 + sec_24 % 10);
+        write_com(0x80 + 0x4e);
+    }
+    else if(i == 12) {
+        change_section(1);
+    }
+    else if(i == 13) {
+        change_section(2);
+    }
+    else if(i == 14) {
+        change_section(3);
+    }
+    else if(i == 15) {
+        change_section(4);
+    }
+    else if(i == 16) {
+        if(overtime_mode) {
+            // 加时赛模式下，按键16用于切换到下一节加时赛
+            if(num < 9) {  // 最多9节加时赛
+                num++;
+                fen = overtime_time;
+                miao = 0;
+                sec_24 = 24;
+                sec_flag = 0;
+                TR1 = 0;
+                
+                // 蜂鸣器提示节开始
+                start_high_beep();
+                
+                // ============ 恢复第一行显示 ============
+                write_com(0x80);
+                if(change_flag) {
+                    write_string(1, 2, "B");
+                    write_string(1, 8, "A");
+                } else {
+                    write_string(1, 2, "A");
+                    write_string(1, 8, "B");
+                }
+                
+                // 显示A队分数
+                if(change_flag) {
+                    write_com(0x80 + 4); // B队位置
+                    write_date(0x30 + b_team / 100);
+                    write_date(0x30 + (b_team % 100) / 10);
+                    write_date(0x30 + b_team % 10);
+                    
+                    write_com(0x80 + 10); // A队位置
+                    write_date(0x30 + a_team / 100);
+                    write_date(0x30 + (a_team % 100) / 10);
+                    write_date(0x30 + a_team % 10);
+                } else {
+                    write_com(0x80 + 4); // A队位置
+                    write_date(0x30 + a_team / 100);
+                    write_date(0x30 + (a_team % 100) / 10);
+                    write_date(0x30 + a_team % 10);
+                    
+                    write_com(0x80 + 10); // B队位置
+                    write_date(0x30 + b_team / 100);
+                    write_date(0x30 + (b_team % 100) / 10);
+                    write_date(0x30 + b_team % 10);
+                }
+                
+                // 更新领先队伍显示
+                update_leading_team();
+                // ============ 恢复第一行显示结束 ============
+                
+                update_table2();
+                write_string(2, 0, table2);
+                
+                write_string(2, 0, "NEXT OT        ");
+                delay(1000);
+                write_string(2, 0, table2);
+            }
+        } else {
+            // 常规比赛模式下，按键16用于循环切换节数
+            if(num < total_sections) {
+                change_section(num + 1);
+            } else {
+                change_section(1);
+            }
+        }
+    }
+}
+
+/*************************************************
+函数名：counter_down
+功能：比赛倒计时和24秒倒计时处理
+*************************************************/
+void counter_down() {
+    if(time >= 20) {
+        miao--;
+        sec_24--;
+        
+        if(sec_flag == 0) {
+            write_com(0x80 + 0x4e);
+            write_date(0x30 + sec_24 / 10);
+            write_date(0x30 + sec_24 % 10);
+            write_com(0x80 + 0x4e);
+        }
+        
+        if(sec_24 == 0) {        // 24秒计时结束
+            sec_24 = 24;
+            if(sec_flag == 0) {
+                sec_flag = 1;    // 标记24秒计时结束
+                // 蜂鸣器提示24秒结束（低频率，2秒）
+                start_low_beep();
+            }
+        }
+        
+        if((miao == 0) && (fen == 0)) {
+            TR1 = 0;
+            
+            if(overtime_mode) {
+                // 加时赛结束
+                if(a_team != b_team) {
+                    // 蜂鸣器提示节结束（高频率，3秒）
+                    start_high_beep();
+                    // 分出胜负，显示胜利动画
+                    show_victory_animation();
+                } else {
+                    // 蜂鸣器提示节结束（高频率，3秒）
+                    start_high_beep();
+                    // 加时赛平局，等待下一次加时
+                    write_string(2, 0, "OT END         ");
+                    delay(1000);
+                    write_string(2, 0, "PRESS OT BUTTON");
+                    delay(1000);
+                    write_string(2, 0, table2);
+                }
+            } else {
+                // 常规比赛结束
+                if(num < total_sections) {
+                    // 蜂鸣器提示节结束（高频率，3秒）
+                    start_high_beep();
+                    // 还有下一节
+                    num++;
+                    fen = sections_time[num-1];
+                    miao = 0;
+                    update_table2();
+                    write_string(2, 0, table2);
+                    
+                    write_string(2, 0, "NEXT SECTION   ");
+                    delay(1000);
+                    write_string(2, 0, table2);
+                    
+                    sec_24 = 24;
+                    sec_flag = 0;
+                    write_com(0x80 + 0x4e);
+                    write_date(0x30 + sec_24 / 10);
+                    write_date(0x30 + sec_24 % 10);
+                    write_com(0x80 + 0x4e);
+                } else {
+                    // 蜂鸣器提示节结束（高频率，3秒）
+                    start_high_beep();
+                    // 常规比赛全部结束
+                    if(a_team != b_team) {
+                        // 分出胜负，显示胜利动画
+                        show_victory_animation();
+                    } else {
+                        // 平局，等待加时赛
+                        game_over = 1;
+                        write_string(2, 0, "DRAW-OVERTIME? ");
+                        delay(1000);
+                        write_string(2, 0, table2);
+                    }
+                }
+            }
+        }
+        
+        if(miao == -1) {
+            miao = 59;
+            fen--;
+        }
+        
+        update_time_display();
+        time = 0;
+    }
+}
+
+/*************************************************
+函数名：timer0
+功能：定时器0中断服务函数（蜂鸣器控制）
+说明：控制两个蜂鸣器的频率和持续时间
+*************************************************/
+void timer0() interrupt 1 {
+    // 高频率蜂鸣器处理
+    if(beep_high_on) {
+        BEEP_HIGH = ~BEEP_HIGH;  // 翻转高频率蜂鸣器引脚
+        beep_high_count++;
+        
+        // 3秒后停止（每50ms计数一次，60次为3秒）
+        if(beep_high_count >= 60) {
+            beep_high_on = 0;
+            BEEP_HIGH = 0;
+            beep_high_count = 0;
+            
+            // 如果没有低频率蜂鸣器在响，停止定时器0
+            if(!beep_low_on) {
+                TR0 = 0;
+                ET0 = 0;
+            }
+        }
+        
+        // 重新加载高频率定时器初值
+        TH0 = (65536 - beep_high_freq) / 256;
+        TL0 = (65536 - beep_high_freq) % 256;
+    }
+    
+    // 低频率蜂鸣器处理
+    if(beep_low_on) {
+        BEEP_LOW = ~BEEP_LOW;    // 翻转低频率蜂鸣器引脚
+        beep_low_count++;
+        
+        // 2秒后停止（每50ms计数一次，40次为2秒）
+        if(beep_low_count >= 40) {
+            beep_low_on = 0;
+            BEEP_LOW = 0;
+            beep_low_count = 0;
+            
+            // 如果没有高频率蜂鸣器在响，停止定时器0
+            if(!beep_high_on) {
+                TR0 = 0;
+                ET0 = 0;
+            }
+        }
+        
+        // 重新加载低频率定时器初值
+        TH0 = (65536 - beep_low_freq) / 256;
+        TL0 = (65536 - beep_low_freq) % 256;
+    }
+}
+
+/*************************************************
+函数名：main
+功能：主函数，程序入口
+*************************************************/
+void main() {
+    LCD1602_init();
+    
+    while(1) {
+        keyscan();
+    }
+}
+
+/*************************************************
+函数名：timer1
+功能：定时器1中断服务函数（比赛计时）
+*************************************************/
+void timer1() interrupt 3 {
+    time++;
+    TL1 = 0x00;
+    TH1 = 0x4c;
+    counter_down();
+}

@@ -1,0 +1,4 @@
+"C:\Users\someo\Desktop\keshe.obj",
+"C:\Users\someo\Desktop\HELLO.obj" 
+TO "C:\Users\someo\Desktop\HELLO" 
+PRINT(".\HELLO.m51") RAMSIZE(256) 
